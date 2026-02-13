@@ -3,6 +3,7 @@ import { join } from 'path'
 import { platform } from 'os'
 import { existsSync } from 'fs'
 import { getDatabase } from '../database'
+import { secureHandler, createRateLimiter } from './ipc-security'
 
 // Types from playwright (imported dynamically)
 type Browser = Awaited<ReturnType<typeof import('playwright')['chromium']['launch']>>
@@ -26,6 +27,64 @@ function getPlaywright(): typeof import('playwright') {
     playwrightModule = require(moduleName)
   }
   return playwrightModule!
+}
+
+// URL validation for browser navigation
+const BLOCKED_IP_RANGES = [
+  /^127\./,
+  /^10\./,
+  /^172\.(1[6-9]|2\d|3[01])\./,
+  /^192\.168\./,
+  /^169\.254\./,
+  /^0\./,
+  /^::1$/,
+  /^fc00:/,
+  /^fe80:/,
+]
+
+const BLOCKED_HOSTS = [
+  'metadata.google.internal',
+  'metadata.google.com',
+]
+
+function validateBrowserUrl(urlString: string): { valid: boolean; error?: string } {
+  try {
+    const url = new URL(urlString)
+
+    // Only allow http and https
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return { valid: false, error: `Blocked URL scheme: ${url.protocol}` }
+    }
+
+    // Block cloud metadata endpoints
+    if (url.hostname === '169.254.169.254' || BLOCKED_HOSTS.includes(url.hostname)) {
+      return { valid: false, error: 'Blocked: cloud metadata endpoint' }
+    }
+
+    // Block private/internal IPs
+    for (const pattern of BLOCKED_IP_RANGES) {
+      if (pattern.test(url.hostname)) {
+        return { valid: false, error: 'Blocked: private/internal IP address' }
+      }
+    }
+
+    return { valid: true }
+  } catch {
+    return { valid: false, error: 'Invalid URL' }
+  }
+}
+
+// Sanitize browser content before feeding to AI
+function sanitizeBrowserContent(content: string): string {
+  // Remove HTML comments (common prompt injection vector)
+  let sanitized = content.replace(/<!--[\s\S]*?-->/g, '')
+  // Remove zero-width characters
+  sanitized = sanitized.replace(/[\u200B-\u200F\u2028-\u202F\uFEFF]/g, '')
+  // Truncate to reasonable length
+  if (sanitized.length > 50000) {
+    sanitized = sanitized.substring(0, 50000) + '\n[Content truncated at 50000 characters]'
+  }
+  return sanitized
 }
 
 // Browser configurations
@@ -157,15 +216,12 @@ async function ensureBrowser(preferredBrowserId?: string, headless: boolean = tr
   // Get the browser config
   const browserId = preferredBrowserId || 'chrome'
   const config = getBrowserConfig(browserId)
-  const appDataDir = join(app.getPath('userData'), 'browser-data', browserId)
 
   // Try to launch with the specified browser
   try {
-    const launchOptions: Parameters<typeof chromium.launchPersistentContext>[1] = {
+    const launchOptions: Parameters<typeof chromium.launch>[0] = {
       headless,
-      viewport: { width: 1280, height: 800 },
-      args: ['--disable-blink-features=AutomationControlled'],
-      ignoreDefaultArgs: ['--enable-automation']
+      args: [],
     }
 
     // If using Chrome or Edge, use the channel option to use the installed browser
@@ -173,18 +229,22 @@ async function ensureBrowser(preferredBrowserId?: string, headless: boolean = tr
       launchOptions.channel = config.channel
     }
 
-    // Use app's persistent context - cookies and sessions will be saved here
-    // Note: We can't directly use user's browser profile (it may be locked)
-    // Users will need to log in once, then sessions persist in our app data
-    context = await chromium.launchPersistentContext(appDataDir, launchOptions)
+    // Use ephemeral context - no persistent sessions or cookies
+    browser = await chromium.launch(launchOptions)
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+    })
     currentBrowserType = browserId
-    console.log(`[Browser] Launched ${browserId} with persistent context at ${appDataDir}`)
+    console.log(`[Browser] Launched ${browserId} with ephemeral context`)
   } catch (error) {
     // Fallback: launch with default Chromium
     console.log('[Browser] Could not use specified browser, launching with default Chromium:', error)
-    context = await chromium.launchPersistentContext(appDataDir, {
+    browser = await chromium.launch({
       headless,
-      viewport: { width: 1280, height: 800 }
+      args: [],
+    })
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
     })
     currentBrowserType = 'chromium'
   }
@@ -218,16 +278,23 @@ async function takeScreenshot(p: Page): Promise<string> {
 }
 
 export function registerBrowserHandlers(): void {
+  // Rate limiter for expensive browser operations
+  const expensiveLimiter = createRateLimiter(10, 60000) // 10 calls per minute
+
   // Get list of available browsers
-  ipcMain.handle('browser:getAvailableBrowsers', async () => {
+  ipcMain.handle('browser:getAvailableBrowsers', secureHandler(async () => {
     return getAvailableBrowsers()
-  })
+  }))
 
   // Navigate to a URL
-  ipcMain.handle('browser:navigate', async (_, url: string) => {
+  ipcMain.handle('browser:navigate', secureHandler(async (_, url: string) => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
+      const urlCheck = validateBrowserUrl(url)
+      if (!urlCheck.valid) {
+        return { error: true, message: urlCheck.error }
+      }
       await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
 
       // Take screenshot after navigation
@@ -245,10 +312,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Navigation failed'
       }
     }
-  })
+  }, expensiveLimiter))
 
   // Get current page info
-  ipcMain.handle('browser:getPageInfo', async () => {
+  ipcMain.handle('browser:getPageInfo', secureHandler(async () => {
     try {
       if (!page || page.isClosed()) {
         return {
@@ -267,10 +334,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Failed to get page info'
       }
     }
-  })
+  }))
 
   // Get page content (text only, cleaned up)
-  ipcMain.handle('browser:getContent', async (_, selector?: string) => {
+  ipcMain.handle('browser:getContent', secureHandler(async (_, selector?: string) => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
@@ -306,7 +373,7 @@ export function registerBrowserHandlers(): void {
       const screenshot = await takeScreenshot(p)
 
       return {
-        content: content.trim(),
+        content: sanitizeBrowserContent(content.trim()),
         url: p.url(),
         title: await p.title(),
         screenshot
@@ -317,10 +384,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Failed to get content'
       }
     }
-  })
+  }, expensiveLimiter))
 
   // Click on an element
-  ipcMain.handle('browser:click', async (_, selector: string) => {
+  ipcMain.handle('browser:click', secureHandler(async (_, selector: string) => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
@@ -357,10 +424,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Click failed'
       }
     }
-  })
+  }, expensiveLimiter))
 
   // Type text into an input
-  ipcMain.handle('browser:type', async (_, selector: string, text: string) => {
+  ipcMain.handle('browser:type', secureHandler(async (_, selector: string, text: string) => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
@@ -377,10 +444,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Type failed'
       }
     }
-  })
+  }, expensiveLimiter))
 
   // Press a key (Enter, Tab, etc.)
-  ipcMain.handle('browser:press', async (_, key: string) => {
+  ipcMain.handle('browser:press', secureHandler(async (_, key: string) => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
@@ -402,10 +469,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Key press failed'
       }
     }
-  })
+  }, expensiveLimiter))
 
   // Take a screenshot
-  ipcMain.handle('browser:screenshot', async () => {
+  ipcMain.handle('browser:screenshot', secureHandler(async () => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
@@ -424,10 +491,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Screenshot failed'
       }
     }
-  })
+  }))
 
   // Get all links on the page
-  ipcMain.handle('browser:getLinks', async () => {
+  ipcMain.handle('browser:getLinks', secureHandler(async () => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
@@ -449,10 +516,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Failed to get links'
       }
     }
-  })
+  }))
 
   // Scroll the page
-  ipcMain.handle('browser:scroll', async (_, direction: 'up' | 'down' | 'top' | 'bottom') => {
+  ipcMain.handle('browser:scroll', secureHandler(async (_, direction: 'up' | 'down' | 'top' | 'bottom') => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
@@ -484,10 +551,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Scroll failed'
       }
     }
-  })
+  }, expensiveLimiter))
 
   // Close the browser
-  ipcMain.handle('browser:close', async () => {
+  ipcMain.handle('browser:close', secureHandler(async () => {
     try {
       if (browser) {
         await browser.close()
@@ -503,10 +570,10 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Close failed'
       }
     }
-  })
+  }))
 
   // Wait for an element to appear
-  ipcMain.handle('browser:waitFor', async (_, selector: string, timeout?: number) => {
+  ipcMain.handle('browser:waitFor', secureHandler(async (_, selector: string, timeout?: number) => {
     try {
       const settings = await getBrowserSettings()
       const p = await ensureBrowser(settings.preferredBrowser || undefined, settings.headless)
@@ -524,14 +591,18 @@ export function registerBrowserHandlers(): void {
           error instanceof Error ? error.message : `Element not found within timeout: ${selector}`
       }
     }
-  })
+  }, expensiveLimiter))
 
   // Open browser for user login - ALWAYS headful so user can interact
-  ipcMain.handle('browser:openForLogin', async (_, url: string) => {
+  ipcMain.handle('browser:openForLogin', secureHandler(async (_, url: string) => {
     try {
       const settings = await getBrowserSettings()
       // Always use headless: false for login so user can see and interact with the browser
       const p = await ensureBrowser(settings.preferredBrowser || undefined, false)
+      const urlCheck = validateBrowserUrl(url)
+      if (!urlCheck.valid) {
+        return { error: true, message: urlCheck.error }
+      }
       await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
 
       return {
@@ -546,7 +617,7 @@ export function registerBrowserHandlers(): void {
         message: error instanceof Error ? error.message : 'Failed to open browser for login'
       }
     }
-  })
+  }, expensiveLimiter))
 }
 
 // Cleanup on app quit
