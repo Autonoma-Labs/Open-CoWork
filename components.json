@@ -11,10 +11,10 @@
     "prefix": ""
   },
   "aliases": {
-    "components": "@/components",
-    "utils": "@/lib/utils",
-    "ui": "@/components/ui",
-    "lib": "@/lib",
-    "hooks": "@/hooks"
+    "components": "src/renderer/components",
+    "utils": "src/renderer/lib/utils",
+    "ui": "src/renderer/components/ui",
+    "lib": "src/renderer/lib",
+    "hooks": "src/renderer/hooks"
   }
 }
