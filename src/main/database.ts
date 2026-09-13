@@ -5,6 +5,127 @@ import { existsSync, copyFileSync } from 'fs'
 
 let prisma: PrismaClient | null = null
 
+// SQLite DDL that mirrors prisma/schema.prisma. It is applied on first launch of a
+// packaged app (and whenever tables are missing), because the packaged app ships no
+// migration files and SQLite creates an empty file for a fresh database URL.
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS "Conversation" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "title" TEXT NOT NULL,
+  "pinned" BOOLEAN NOT NULL DEFAULT false,
+  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" DATETIME NOT NULL
+);
+CREATE TABLE IF NOT EXISTS "Image" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "conversationId" TEXT NOT NULL,
+  "sequenceNum" INTEGER NOT NULL,
+  "filename" TEXT NOT NULL,
+  "mimeType" TEXT NOT NULL,
+  "source" TEXT NOT NULL,
+  "sourceUrl" TEXT,
+  "sourceName" TEXT,
+  "description" TEXT,
+  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "Image_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "Conversation" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "Image_conversationId_sequenceNum_key" ON "Image"("conversationId", "sequenceNum");
+CREATE TABLE IF NOT EXISTS "Message" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "conversationId" TEXT NOT NULL,
+  "role" TEXT NOT NULL,
+  "content" TEXT NOT NULL,
+  "thinking" TEXT,
+  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "Message_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "Conversation" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE TABLE IF NOT EXISTS "ToolCall" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "messageId" TEXT NOT NULL,
+  "toolName" TEXT NOT NULL,
+  "input" TEXT NOT NULL,
+  "output" TEXT,
+  "status" TEXT NOT NULL,
+  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "ToolCall_messageId_fkey" FOREIGN KEY ("messageId") REFERENCES "Message" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE TABLE IF NOT EXISTS "Skill" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "name" TEXT NOT NULL,
+  "description" TEXT,
+  "content" TEXT NOT NULL,
+  "sourceUrl" TEXT,
+  "enabled" BOOLEAN NOT NULL DEFAULT true,
+  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" DATETIME NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "Skill_name_key" ON "Skill"("name");
+CREATE TABLE IF NOT EXISTS "Permission" (
+  "id" TEXT NOT NULL PRIMARY KEY,
+  "path" TEXT NOT NULL,
+  "operation" TEXT NOT NULL,
+  "scope" TEXT NOT NULL,
+  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "Permission_path_operation_key" UNIQUE ("path", "operation")
+);
+CREATE TABLE IF NOT EXISTS "Settings" (
+  "id" TEXT NOT NULL PRIMARY KEY DEFAULT 'default',
+  "theme" TEXT NOT NULL DEFAULT 'system',
+  "defaultModel" TEXT NOT NULL DEFAULT 'anthropic/claude-sonnet-4',
+  "analyticsOptIn" BOOLEAN,
+  "onboardingComplete" BOOLEAN NOT NULL DEFAULT false,
+  "preferredBrowser" TEXT,
+  "browserHeadless" BOOLEAN NOT NULL DEFAULT true,
+  "updatedAt" DATETIME NOT NULL
+);
+`
+
+// Returns true if the database already has the expected tables.
+async function schemaExists(client: PrismaClient): Promise<boolean> {
+  try {
+    const rows = (await client.$queryRawUnsafe(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('Conversation', 'Message', 'Settings', 'Skill', 'Permission')`
+    )) as Array<{ name: string }>
+    return rows.length === 5
+  } catch {
+    return false
+  }
+}
+
+// Creates the schema on a fresh/empty database. Tries `prisma db push` with the
+// schema shipped in resources when the CLI is bundled, falling back to DDL above.
+async function ensureSchema(client: PrismaClient, dbPath: string): Promise<void> {
+  const schemaPath = join(process.resourcesPath, 'prisma', 'schema.prisma')
+  const prismaCliPath = join(process.resourcesPath, 'node_modules', 'prisma', 'build', 'index.js')
+  if (app.isPackaged && existsSync(schemaPath) && existsSync(prismaCliPath)) {
+    try {
+      const { execFile } = require('child_process') as typeof import('child_process')
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          process.execPath,
+          [prismaCliPath, 'db', 'push', '--schema', schemaPath, '--skip-generate', '--accept-data-loss'],
+          {
+            env: {
+              ...process.env,
+              DATABASE_URL: `file:${dbPath}`
+            },
+            windowsHide: true
+          },
+          (error) => (error ? reject(error) : resolve())
+        )
+      })
+      return
+    } catch (error) {
+      console.warn('[Database] prisma db push failed, falling back to embedded DDL:', error)
+    }
+  }
+  // $executeRawUnsafe prepares a single statement, so run each DDL statement separately.
+  const statements = SCHEMA_SQL.split(';').map((s) => s.trim()).filter(Boolean)
+  for (const statement of statements) {
+    await client.$executeRawUnsafe(statement)
+  }
+}
+
 // Pre-installed skills for document handling
 const PRE_INSTALLED_SKILLS = [
   {
@@ -410,6 +531,18 @@ export async function initDatabase(): Promise<PrismaClient> {
 
   // Connect to database
   await prisma.$connect()
+
+  // Fresh installs (packaged app) create an empty SQLite file - make sure the schema
+  // exists before any query runs, otherwise "The table main.Settings does not exist".
+  try {
+    if (!(await schemaExists(prisma))) {
+      console.log('[Database] Schema missing, creating tables...')
+      await ensureSchema(prisma, dbPath)
+      console.log('[Database] Schema created')
+    }
+  } catch (error) {
+    console.error('Failed to create database schema:', error)
+  }
 
   // Ensure default settings exist
   try {
